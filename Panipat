@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Sketchpad</title>
+<style>
+*{box-sizing:border-box}
+:root{--bg:#f5f5f2;--bar:#ffffff;--ink:#1c1c1c;--line:#d8d8d2;--on:#2f5d50;--paper:#ffffff}
+@media (prefers-color-scheme:dark){
+  :root:not([data-theme="light"]){--bg:#1a1b1a;--bar:#262826;--ink:#ecece6;--line:#3a3d3a;--on:#7fc4ae;--paper:#2b2d2b}
+}
+:root[data-theme="dark"]{--bg:#1a1b1a;--bar:#262826;--ink:#ecece6;--line:#3a3d3a;--on:#7fc4ae;--paper:#2b2d2b}
+
+html,body{height:100%;margin:0}
+body{
+  background:var(--bg);color:var(--ink);
+  font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  display:flex;flex-direction:column;height:100dvh;
+  padding-top:env(safe-area-inset-top,0px);
+  padding-bottom:env(safe-area-inset-bottom,0px);
+  overscroll-behavior:none;
+  -webkit-user-select:none;user-select:none;
+  -webkit-touch-callout:none;-webkit-tap-highlight-color:transparent;
+}
+.bar{display:flex;gap:8px;align-items:center;padding:8px;background:var(--bar);
+     border-bottom:1px solid var(--line);overflow-x:auto;flex:none}
+.bar>*{flex:none}
+button{font:inherit;background:transparent;color:var(--ink);border:1px solid var(--line);
+       border-radius:8px;padding:8px 12px;min-height:40px;white-space:nowrap;cursor:pointer}
+button[aria-pressed="true"]{background:var(--on);color:#fff;border-color:var(--on)}
+button:focus-visible,input:focus-visible{outline:2px solid var(--on);outline-offset:2px}
+input[type=color]{width:40px;height:40px;border:1px solid var(--line);border-radius:8px;padding:2px;background:transparent}
+input[type=range]{width:90px}
+label{display:flex;align-items:center;gap:6px;font-size:14px}
+.wrap{flex:1;min-height:0;padding:8px}
+canvas{display:block;width:100%;height:100%;background:var(--paper);
+       border:1px solid var(--line);border-radius:8px;touch-action:none}
+</style>
+</head>
+<body>
+<div class="bar">
+  <button id="pen" aria-pressed="true">Pen</button>
+  <button id="eraser" aria-pressed="false">Eraser</button>
+  <input type="color" id="color" value="#2f5d50" aria-label="Color">
+  <label>Size <input type="range" id="size" min="1" max="40" value="4"></label>
+  <button id="undo">Undo</button>
+  <button id="clear">Clear</button>
+  <button id="save">Save PNG</button>
+</div>
+<div class="wrap"><canvas id="c"></canvas></div>
+<script>
+const c = document.getElementById('c');
+const x = c.getContext('2d');
+const penBtn     = document.getElementById('pen');
+const eraserBtn  = document.getElementById('eraser');
+const colorInput = document.getElementById('color');
+const sizeInput  = document.getElementById('size');
+const undoBtn    = document.getElementById('undo');
+const clearBtn   = document.getElementById('clear');
+const saveBtn    = document.getElementById('save');
+
+let tool = 'pen';
+let strokes = [];        // every stroke, oldest first
+let cur = null;          // stroke currently being drawn
+let activeId = null;     // pointerId that owns `cur`
+let W = 0, H = 0, dpr = 1;
+let paperColor = '#ffffff';
+let clearArmed = false, clearTimer = 0;
+
+/* ---------- theme ---------- */
+function readPaper(){
+  paperColor = getComputedStyle(document.documentElement)
+                 .getPropertyValue('--paper').trim() || '#ffffff';
+}
+
+/* ---------- sizing ---------- */
+function fit(){
+  const w = c.clientWidth, h = c.clientHeight;   // content box, excludes border
+  if (!w || !h) return;
+  const d = window.devicePixelRatio || 1;
+  const bw = Math.round(w * d), bh = Math.round(h * d);
+  if (W === w && H === h && dpr === d && c.width === bw && c.height === bh) return;
+  W = w; H = h; dpr = d;
+  c.width = bw; c.height = bh;                   // also clears the bitmap
+  x.setTransform(bw / w, 0, 0, bh / h, 0, 0);    // draw in CSS px
+  redraw();
+}
+let resizeQueued = false;
+function queueFit(){
+  if (resizeQueued) return;
+  resizeQueued = true;
+  requestAnimationFrame(() => { resizeQueued = false; fit(); });
+}
+
+/* ---------- painting ---------- */
+function paintDot(s, p){
+  x.fillStyle = s.erase ? paperColor : s.color;
+  x.beginPath();
+  x.arc(p.x, p.y, s.size / 2, 0, Math.PI * 2);
+  x.fill();
+}
+function paintSegment(s, a, b){
+  x.strokeStyle = s.erase ? paperColor : s.color;
+  x.lineWidth = s.size;
+  x.lineCap = x.lineJoin = 'round';
+  x.beginPath();
+  x.moveTo(a.x, a.y);
+  x.lineTo(b.x, b.y);
+  x.stroke();
+}
+function paintStroke(s){
+  const p = s.pts;
+  if (p.length === 1) return paintDot(s, p[0]);
+  x.strokeStyle = x.fillStyle = s.erase ? paperColor : s.color;
+  x.lineWidth = s.size;
+  x.lineCap = x.lineJoin = 'round';
+  x.beginPath();
+  x.moveTo(p[0].x, p[0].y);
+  for (let i = 1; i < p.length; i++) x.lineTo(p[i].x, p[i].y);
+  x.stroke();
+}
+function redraw(){
+  x.save();
+  x.setTransform(1, 0, 0, 1, 0, 0);              // device space: guarantees full coverage
+  x.fillStyle = paperColor;
+  x.fillRect(0, 0, c.width, c.height);
+  x.restore();
+  for (const s of strokes) paintStroke(s);
+}
+
+/* ---------- coordinates (account for the 1px border) ---------- */
+function pos(e){
+  const r = c.getBoundingClientRect();
+  return { x: e.clientX - r.left - c.clientLeft, y: e.clientY - r.top - c.clientTop };
+}
+
+/* ---------- input ---------- */
+c.addEventListener('pointerdown', e => {
+  if (activeId !== null) return;                       // another finger owns the canvas
+  if (e.pointerType === 'mouse' && e.button !== 0) return;
+  e.preventDefault();
+  activeId = e.pointerId;
+  try { c.setPointerCapture(e.pointerId); } catch (_) {}
+
+  const sz = +sizeInput.value;
+  cur = {
+    color: colorInput.value,
+    size: tool === 'eraser' ? sz * 3 : sz,
+    erase: tool === 'eraser',
+    pts: [pos(e)]
+  };
+  strokes.push(cur);
+  paintDot(cur, cur.pts[0]);
+});
+
+c.addEventListener('pointermove', e => {
+  if (e.pointerId !== activeId || !cur) return;
+  if (e.pointerType === 'mouse' && e.buttons === 0) return endStroke();  // missed pointerup
+  e.preventDefault();
+
+  const coalesced = e.getCoalescedEvents ? e.getCoalescedEvents() : [];
+  const list = coalesced.length ? coalesced : [e];
+  for (const ev of list){
+    const p = pos(ev);
+    const a = cur.pts[cur.pts.length - 1];
+    const dx = p.x - a.x, dy = p.y - a.y;
+    if (dx * dx + dy * dy < 1) continue;               // drop sub-pixel jitter
+    cur.pts.push(p);
+    paintSegment(cur, a, p);
+  }
+});
+
+function endStroke(){
+  if (activeId === null) return;
+  try {
+    if (c.hasPointerCapture(activeId)) c.releasePointerCapture(activeId);
+  } catch (_) {}
+  activeId = null;
+  cur = null;
+}
+c.addEventListener('pointerup', endStroke);
+c.addEventListener('pointercancel', endStroke);
+c.addEventListener('lostpointercapture', endStroke);
+
+/* ---------- tools ---------- */
+function setTool(t){
+  tool = t;
+  penBtn.setAttribute('aria-pressed', String(t === 'pen'));
+  eraserBtn.setAttribute('aria-pressed', String(t === 'eraser'));
+}
+penBtn.addEventListener('click', () => setTool('pen'));
+eraserBtn.addEventListener('click', () => setTool('eraser'));
+
+/* ---------- undo / clear / save ---------- */
+undoBtn.addEventListener('click', () => {
+  if (cur) return;
+  disarmClear();
+  strokes.pop();
+  redraw();
+});
+
+function disarmClear(){
+  clearTimeout(clearTimer);
+  clearArmed = false;
+  clearBtn.textContent = 'Clear';
+}
+clearBtn.addEventListener('click', () => {
+  if (cur) return;
+  if (!clearArmed){
+    clearArmed = true;
+    clearBtn.textContent = 'Tap again to clear';
+    clearTimer = setTimeout(disarmClear, 2500);
+    return;
+  }
+  disarmClear();
+  strokes = [];
+  redraw();
+});
+
+saveBtn.addEventListener('click', () => {
+  c.toBlob(blob => {
+    if (!blob) return;
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'sketch.png';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }, 'image/png');
+});
+
+/* ---------- keyboard ---------- */
+addEventListener('keydown', e => {
+  if (!(e.metaKey || e.ctrlKey)) return;
+  if (e.key === 'z' || e.key === 'Z'){ e.preventDefault(); undoBtn.click(); }
+});
+
+/* ---------- boot ---------- */
+addEventListener('resize', queueFit);
+addEventListener('orientationchange', queueFit);
+
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+  readPaper(); redraw();
+});
+new MutationObserver(() => { readPaper(); redraw(); })
+  .observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+
+readPaper();
+fit();
+</script>
+</body>
+</html>
